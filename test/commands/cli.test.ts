@@ -135,7 +135,8 @@ describe("chapters", () => {
 
     const second = join(home.dir(), "second.txt");
     await writeFile(second, "Twice upon a time.\n");
-    const saved = await run(["chapters", "save", novel.id, chapter.chapterId, "--file", second]);
+    const base = (await api.getDraft(novel.id, chapter.chapterId)).updatedAt;
+    const saved = await run(["chapters", "save", novel.id, chapter.chapterId, "--file", second, "--base-updated-at", base]);
     expect(saved.code).toBe(0);
     expect(api.calls).toContain(`saveDraft ${chapter.chapterId} base`);
     const shown = await run(["chapters", "show", novel.id, chapter.chapterId]);
@@ -161,9 +162,41 @@ describe("chapters", () => {
     };
     const file = join(home.dir(), "c.txt");
     await writeFile(file, "x");
-    const result = await run(["chapters", "save", novel.id, chapter.chapterId, "--file", file]);
+    const result = await run(["chapters", "save", novel.id, chapter.chapterId, "--file", file, "--base-updated-at", "x"]);
     expect(result.code).toBe(4);
     expect(result.stderr).toMatch(/^error: Changed elsewhere/);
+  });
+});
+
+describe("chapters save base", () => {
+  it("requires --base-updated-at or --force, and detects an edit made after show", async () => {
+    const novel = await api.createManuscript({ title: "Book" });
+    const chapter = await api.createChapter(novel.id, { title: "One", body: "Draft." });
+    const out = join(home.dir(), "one.txt");
+    const shown = await run(["chapters", "show", novel.id, chapter.chapterId, "--out", out]);
+    expect(shown.code).toBe(0);
+    const updatedAt = (await api.getDraft(novel.id, chapter.chapterId)).updatedAt;
+    expect(shown.stderr).toContain(`updatedAt ${updatedAt}`);
+    const hint = `albedo chapters save ${novel.id} ${chapter.chapterId} --file ${out} --base-updated-at ${updatedAt}`;
+    expect(shown.stderr).toContain(hint);
+
+    await writeFile(out, "My edit.");
+    const bare = await run(["chapters", "save", novel.id, chapter.chapterId, "--file", out]);
+    expect(bare.code).toBe(2);
+    expect(bare.stderr).toMatch(/--base-updated-at.*--force/s);
+    const both = await run(["chapters", "save", novel.id, chapter.chapterId, "--file", out, "--force", "--base-updated-at", updatedAt]);
+    expect(both.code).toBe(2);
+
+    // Someone edits the chapter on the web after show: the save is a conflict, not an overwrite.
+    api.remoteEdit(novel.id, chapter.chapterId, "Web edit.");
+    const args = hint.split(" ").slice(1);
+    const stale = await run(args);
+    expect(stale.code).toBe(4);
+    expect(api.bodies(novel.id)[0]!.body).toBe("Web edit.");
+
+    const forced = await run(["chapters", "save", novel.id, chapter.chapterId, "--file", out, "--force"]);
+    expect(forced.code).toBe(0);
+    expect(api.bodies(novel.id)[0]!.body).toBe("My edit.");
   });
 });
 

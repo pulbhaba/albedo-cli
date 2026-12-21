@@ -13,6 +13,7 @@ import {
   status,
   updateBookSettings,
   writeChapterText,
+  writeState,
 } from "../../src/workspace/index.js";
 import { FakeNovels } from "./fake-novels.js";
 
@@ -215,6 +216,116 @@ describe("push", () => {
     await updateBookSettings(dir, { coverImage: null });
     result = await push(api, dir);
     expect(result.actions.map((a) => a.kind)).toEqual(["delete-cover"]);
+  });
+});
+
+describe("push order", () => {
+  it("keeps a remote reorder when chapters are only appended locally", async () => {
+    const { novelId, ids } = await pushedBook();
+    api.remoteReorder(novelId, [ids[1]!, ids[0]!]);
+    await addChapter(dir, "Three", { body: "third" });
+    const result = await push(api, dir);
+    expect(result.actions.map((a) => a.kind)).toEqual(["create-chapter"]);
+    expect(result.conflicts).toEqual([]);
+    expect(result.skipped).toMatchObject([{ kind: "order" }]);
+    const three = (await readBook(dir)).chapters[2]!.id!;
+    expect(api.bodies(novelId).map((c) => c.id)).toEqual([ids[1], ids[0], three]);
+    expect((await readState(dir)).order).toEqual(ids);
+
+    // Pull then takes the remote order.
+    await pull(api, dir);
+    expect((await readBook(dir)).chapters.map((c) => c.id)).toEqual([ids[1], ids[0], three]);
+    expect((await push(api, dir)).actions).toEqual([]);
+  });
+
+  it("reports an order conflict when both sides reordered, and pushes the local order with force", async () => {
+    const { novelId, ids } = await pushedBook();
+    await addChapter(dir, "Three", { body: "third" });
+    await push(api, dir);
+    const all = (await readBook(dir)).chapters.map((c) => c.id!);
+    api.remoteReorder(novelId, [all[2]!, all[0]!, all[1]!]);
+    await updateBookSettings(dir, { chapterOrder: ["2", "1", "3"] });
+    const result = await push(api, dir);
+    expect(result.conflicts).toMatchObject([{ kind: "order" }]);
+    expect(api.bodies(novelId).map((c) => c.id)).toEqual([all[2], all[0], all[1]]);
+    expect((await readState(dir)).order).toEqual(all);
+
+    const forced = await push(api, dir, { force: true });
+    expect(forced.conflicts).toEqual([]);
+    expect(api.bodies(novelId).map((c) => c.id)).toEqual([ids[1], ids[0], all[2]]);
+  });
+
+  it("reports an order conflict when the last synced order is unknown and the orders differ", async () => {
+    const { novelId, ids } = await pushedBook();
+    const state = await readState(dir);
+    delete state.order;
+    await writeState(dir, state);
+    api.remoteReorder(novelId, [ids[1]!, ids[0]!]);
+    const result = await push(api, dir);
+    expect(result.conflicts).toMatchObject([{ kind: "order" }]);
+    expect(api.bodies(novelId).map((c) => c.id)).toEqual([ids[1], ids[0]]);
+  });
+});
+
+describe("push publish", () => {
+  it("does not publish chapters whose remote draft differs from the local file", async () => {
+    const { novelId, ids } = await pushedBook();
+    api.remoteEdit(novelId, ids[1]!, "web edit");
+    await writeChapterText(dir, 1, "local edit");
+    api.remoteEdit(novelId, ids[0]!, "web edit too");
+    const result = await push(api, dir, { publish: true });
+    expect(result.actions.filter((a) => a.kind === "publish-chapter")).toEqual([]);
+    expect(result.conflicts.map((c) => c.chapterId)).toEqual([ids[0]]);
+    const skipped = result.skipped.filter((s) => s.kind === "publish-chapter");
+    expect(skipped.map((s) => s.chapterId)).toEqual([ids[0], ids[1]]);
+    expect(skipped[1]!.reason).toMatch(/remote draft differs/);
+    expect(api.bodies(novelId).map((c) => c.status)).toEqual(["draft", "draft"]);
+
+    // Chapters unchanged on both sides are published.
+    await pull(api, dir, { force: true });
+    const again = await push(api, dir, { publish: true });
+    expect(again.actions.filter((a) => a.kind === "publish-chapter").map((a) => a.chapterId)).toEqual(ids);
+  });
+});
+
+describe("metadata without a last sync", () => {
+  async function forgetMetadataBase() {
+    const state = await readState(dir);
+    state.metadataHash = null;
+    await writeState(dir, state);
+  }
+
+  it("reports a conflict on push and pull when the settings differ, and resolves with force", async () => {
+    const { novelId } = await pushedBook();
+    await api.updateManuscript(novelId, { synopsis: "From the web" });
+    await updateBookSettings(dir, { synopsis: "Local" });
+    await forgetMetadataBase();
+    api.calls = [];
+
+    const pushed = await push(api, dir);
+    expect(pushed.conflicts).toMatchObject([{ kind: "metadata" }]);
+    expect(api.mutations()).toEqual([]);
+    const pulled = await pull(api, dir);
+    expect(pulled.conflicts).toMatchObject([{ kind: "metadata" }]);
+    expect((await readBook(dir)).synopsis).toBe("Local");
+
+    await pull(api, dir, { force: true });
+    expect((await readBook(dir)).synopsis).toBe("From the web");
+    expect((await readState(dir)).metadataHash).not.toBeNull();
+  });
+
+  it("pushes with force, and records the base when both sides match", async () => {
+    const { novelId } = await pushedBook();
+    await updateBookSettings(dir, { synopsis: "Local" });
+    await forgetMetadataBase();
+    const forced = await push(api, dir, { force: true });
+    expect(forced.actions.map((a) => a.kind)).toEqual(["update-metadata"]);
+    expect((await api.getManuscript(novelId)).synopsis).toBe("Local");
+
+    await forgetMetadataBase();
+    const same = await push(api, dir);
+    expect(same.conflicts).toEqual([]);
+    expect((await readState(dir)).metadataHash).not.toBeNull();
   });
 });
 

@@ -111,6 +111,9 @@ function syncedEntry(file: string, body: string, title: string, updatedAt: strin
   return { file, bodyHash: hashText(body), title, updatedAt };
 }
 
+const UNKNOWN_METADATA_BASE =
+  "Metadata differs from the server and there is no last sync to compare with; pull with force to take the server's, or push with force to keep book.toml's.";
+
 // Status
 
 /**
@@ -305,8 +308,11 @@ export async function push(api: WorkspaceApi, dir: string, options: PushOptions 
     const fields = metadataDiff(localMeta, remoteMeta);
     if (fields.length === 0) {
       state.metadataHash = metadataHash(remoteMeta);
-    } else if (force || state.metadataHash === null || localMetaHash !== state.metadataHash) {
-      const remoteChangedToo = state.metadataHash !== null && metadataHash(remoteMeta) !== state.metadataHash;
+    } else if (state.metadataHash === null && !force) {
+      // No last sync to compare with: neither side can be assumed to be the newer one.
+      conflict({ kind: "metadata", reason: UNKNOWN_METADATA_BASE });
+    } else if (force || localMetaHash !== state.metadataHash) {
+      const remoteChangedToo = metadataHash(remoteMeta) !== state.metadataHash;
       if (remoteChangedToo && !force) {
         conflict({ kind: "metadata", reason: "Metadata changed both locally and remotely; pull, or push with force." });
       } else {
@@ -352,6 +358,8 @@ export async function push(api: WorkspaceApi, dir: string, options: PushOptions 
     remoteById.set(chapter.chapterId, chapter);
   };
   const conflicted = new Set<ChapterEntry>();
+  /** Chapters whose remote draft equals the local file after this push (or would, in a dry run). */
+  const inSync = new Set<ChapterEntry>();
   const created: string[] = [];
   /** Planned ids for chapters created in a dry run. */
   const idOf = new Map<ChapterEntry, string>();
@@ -367,6 +375,7 @@ export async function push(api: WorkspaceApi, dir: string, options: PushOptions 
         idOf.set(entry, planned);
         remoteOrder.push(planned);
         created.push(planned);
+        inSync.add(entry);
         continue;
       }
       const chapter = await api.createChapter(novelId, { title: entry.title, body });
@@ -376,6 +385,7 @@ export async function push(api: WorkspaceApi, dir: string, options: PushOptions 
       remoteOrder.push(chapter.chapterId);
       created.push(chapter.chapterId);
       state.chapters[chapter.chapterId] = syncedEntry(entry.file, body, chapter.title, chapter.updatedAt);
+      inSync.add(entry);
       await persist();
       continue;
     }
@@ -400,6 +410,7 @@ export async function push(api: WorkspaceApi, dir: string, options: PushOptions 
       if (hashText(draft.body) === local.hash && draft.title === entry.title) {
         state.chapters[id] = syncedEntry(entry.file, body, draft.title, draft.updatedAt);
         remoteById.set(id, draft);
+        inSync.add(entry);
         await persist();
         continue;
       }
@@ -409,6 +420,7 @@ export async function push(api: WorkspaceApi, dir: string, options: PushOptions 
     }
     if (!localChange) {
       if (remoteChange) skip({ kind: "chapter", ...item, reason: "Changed remotely; pull to update the local file." });
+      else inSync.add(entry);
       continue;
     }
     if (remoteChange && !force) {
@@ -420,6 +432,7 @@ export async function push(api: WorkspaceApi, dir: string, options: PushOptions 
     const titleChanged = entry.title !== remoteChapter.title;
     if (!bodyChanged && titleChanged) {
       act({ kind: "rename-chapter", ...item });
+      inSync.add(entry);
       if (!dryRun) {
         const renamed = await api.renameChapter(novelId!, id, entry.title);
         remoteById.set(id, renamed);
@@ -429,7 +442,10 @@ export async function push(api: WorkspaceApi, dir: string, options: PushOptions 
       continue;
     }
     act({ kind: "save-chapter", ...item, ...(titleChanged ? { detail: "title changed" } : {}) });
-    if (dryRun) continue;
+    if (dryRun) {
+      inSync.add(entry);
+      continue;
+    }
     try {
       const draft = await api.saveDraft(novelId!, id, {
         body,
@@ -438,6 +454,7 @@ export async function push(api: WorkspaceApi, dir: string, options: PushOptions 
       });
       remoteById.set(id, draft);
       state.chapters[id] = syncedEntry(entry.file, body, draft.title, draft.updatedAt);
+      inSync.add(entry);
       await persist();
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
@@ -486,26 +503,35 @@ export async function push(api: WorkspaceApi, dir: string, options: PushOptions 
     .filter((id): id is string => id !== undefined && present.has(id));
   const localSet = new Set(localOrder);
   const desired = [...localOrder, ...remoteOrder.filter((id) => !localSet.has(id))];
-  let finalOrder = remoteOrder;
+  let finalOrder: string[] | null = remoteOrder;
   if (!arraysEqual(desired, remoteOrder)) {
-    const localOrderChanged =
-      !state.order ||
-      created.some((id) => localSet.has(id)) ||
-      !sameRelativeOrder(
-        localOrder.filter((id) => remoteOrderBefore.includes(id)),
-        state.order,
-      );
-    if (force || localOrderChanged || sameRelativeOrder(remoteOrderBefore, state.order ?? [])) {
+    // Chapters created in this push are appended by the server; only their position before an existing chapter
+    // is a local order change.
+    const createdSet = new Set(created);
+    const existing = localOrder.filter((id) => !createdSet.has(id));
+    const createdAtEnd = localOrder.slice(existing.length).every((id) => createdSet.has(id));
+    const agree = createdAtEnd && sameRelativeOrder(existing, remoteOrderBefore);
+    const base = state.order;
+    const localOrderChanged = base ? !createdAtEnd || !sameRelativeOrder(existing, base) : !agree;
+    const remoteOrderChanged = base ? !sameRelativeOrder(remoteOrderBefore, base) : !agree;
+    if (!force && agree) {
+      // Both sides already list the chapters in the same order; nothing to send.
+    } else if (force || !remoteOrderChanged) {
       act({ kind: "reorder", detail: `${desired.length} chapters` });
       if (!dryRun) {
         for (const chapter of await api.reorderChapters(novelId!, desired)) adopt(chapter);
       }
       finalOrder = desired;
+    } else if (localOrderChanged) {
+      conflict({ kind: "order", reason: "Chapter order changed both locally and remotely; pull, or push with force." });
+      finalOrder = null;
     } else {
       skip({ kind: "order", reason: "Chapter order changed remotely; pull to update book.toml." });
+      finalOrder = null;
     }
   }
-  if (!dryRun) {
+  if (!dryRun && finalOrder) {
+    // On a skip or conflict the last synced order stays, so pull still sees the remote reorder.
     state.order = [...finalOrder];
     await persist();
   }
@@ -522,6 +548,14 @@ export async function push(api: WorkspaceApi, dir: string, options: PushOptions 
     const chapter = entry.id ? remoteById.get(entry.id) : undefined;
     if (entry.id && !chapter) {
       skip({ kind: "publish-chapter", ...item, reason: "Not published: the chapter does not exist remotely." });
+      continue;
+    }
+    if (!inSync.has(entry)) {
+      skip({
+        kind: "publish-chapter",
+        ...item,
+        reason: "Not published: the remote draft differs from the local file; pull first.",
+      });
       continue;
     }
     if (chapter && chapter.status === "published" && !chapter.hasUnpublishedChanges) {
@@ -565,11 +599,14 @@ export async function pull(api: WorkspaceApi, dir: string, options: PullOptions 
   if (fields.length === 0) {
     state.metadataHash = remoteHash;
   } else if (remoteHash !== state.metadataHash) {
-    const localChange = state.metadataHash !== null && metadataHash(localMeta) !== state.metadataHash;
+    const localChange = state.metadataHash === null || metadataHash(localMeta) !== state.metadataHash;
     if (localChange && !force) {
       result.conflicts.push({
         kind: "metadata",
-        reason: "Metadata changed both locally and remotely; push with force, or pull with force.",
+        reason:
+          state.metadataHash === null
+            ? UNKNOWN_METADATA_BASE
+            : "Metadata changed both locally and remotely; push with force, or pull with force.",
       });
     } else {
       applyMetadata(settings, remoteMeta);

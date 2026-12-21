@@ -128,6 +128,8 @@ describe("mcp server", () => {
     );
     const byName = new Map(tools.map((t) => [t.name, t]));
     expect(byName.get("list_novels")?.annotations?.readOnlyHint).toBe(true);
+    expect(byName.get("save_chapter")?.description).toMatch(/without baseUpdatedAt.*last writer wins/);
+    expect(byName.get("save_chapter")?.inputSchema.required).not.toContain("baseUpdatedAt");
     expect(byName.get("delete_novel")?.annotations?.destructiveHint).toBe(true);
     expect(byName.get("delete_novel")?.inputSchema.required).toEqual(expect.arrayContaining(["novelId", "confirm"]));
   });

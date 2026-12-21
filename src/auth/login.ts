@@ -119,9 +119,8 @@ export async function login(profile: ResolvedProfile, options: LoginOptions = {}
     }
     const q = url.searchParams;
     if (q.get("state") !== state) {
-      finished = true;
-      respond(res, 400, "Sign-in failed", "The sign-in response did not match this request. Run `albedo login` again.");
-      settle.reject(new CliError("Login failed: state mismatch in the authorization response."));
+      // Not the response to this request (a stale tab or a forged link): refuse it and keep waiting.
+      respond(res, 400, "Sign-in not accepted", "This response does not belong to the current `albedo login`; it was ignored.");
       return;
     }
     const error = q.get("error");

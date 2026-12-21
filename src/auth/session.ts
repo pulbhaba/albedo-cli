@@ -2,7 +2,7 @@ import type { ResolvedProfile } from "../config/config.js";
 import { NotLoggedInError } from "../util/errors.js";
 import { EDITOR_ROLE, tokenClaims, type TokenClaims } from "./jwt.js";
 import { OAuthError, requestToken } from "./oauth.js";
-import { deleteCredentials, loadCredentials, saveCredentials, type StoredCredentials } from "./store.js";
+import { deleteCredentials, loadCredentials, saveCredentials, withCredentialsLock, type StoredCredentials } from "./store.js";
 
 /** Refresh the access token when it expires within this many milliseconds. */
 export const REFRESH_MARGIN_MS = 60 * 1000;
@@ -47,16 +47,36 @@ async function doRefresh(profile: SessionProfile, current: StoredCredentials): P
   }
 }
 
-/** Exchanges the stored refresh token for new tokens and stores them (refresh tokens rotate). */
-export async function refresh(profile: SessionProfile): Promise<StoredCredentials> {
+export interface RefreshOptions {
+  /**
+   * Refresh even when the stored access token is not about to expire (default true). When false, a stored token
+   * that is still fresh is returned as is.
+   */
+  force?: boolean;
+  /**
+   * The access token the caller found stale or rejected. When the stored token differs from it and is fresh,
+   * another process has refreshed meanwhile and the stored token is returned without refreshing.
+   */
+  previousAccessToken?: string;
+}
+
+/**
+ * Exchanges the stored refresh token for new tokens and stores them (refresh tokens rotate). Runs under a
+ * cross-process lock and re-reads the stored credentials inside it, so concurrent processes refresh only once.
+ */
+export async function refresh(profile: SessionProfile, options: RefreshOptions = {}): Promise<StoredCredentials> {
   const key = `${profile.name}\u0000${profile.authBaseUrl}`;
   const pending = inFlight.get(key);
   if (pending) return pending;
-  const run = (async () => {
+  const force = options.force ?? true;
+  const run = withCredentialsLock(async () => {
     const current = await storedCredentials(profile);
     if (!current) throw notLoggedIn(profile);
+    const refreshedElsewhere =
+      options.previousAccessToken !== undefined && current.accessToken !== options.previousAccessToken;
+    if (!expiresSoon(current) && (!force || refreshedElsewhere)) return current;
     return doRefresh(profile, current);
-  })();
+  });
   inFlight.set(key, run);
   try {
     return await run;
@@ -84,7 +104,11 @@ export async function getAccessToken(profile: SessionProfile, options: GetAccess
   const credentials = await storedCredentials(profile);
   if (!credentials) throw notLoggedIn(profile);
   if (!options.forceRefresh && !expiresSoon(credentials)) return credentials.accessToken;
-  return (await refresh(profile)).accessToken;
+  const refreshed = await refresh(profile, {
+    force: options.forceRefresh ?? false,
+    previousAccessToken: credentials.accessToken,
+  });
+  return refreshed.accessToken;
 }
 
 /** A token provider bound to a profile, in the shape the API client expects. */

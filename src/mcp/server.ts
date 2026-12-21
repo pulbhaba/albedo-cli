@@ -354,13 +354,15 @@ export function createMcpServer(deps: McpServerDeps): McpServer {
     {
       title: "Save chapter",
       description:
-        "Replaces a chapter's draft body (and optionally its title) on Albedo. Pass baseUpdatedAt from read_chapter so a newer remote edit is reported as a conflict instead of being overwritten. Published readers see the change only after publish_chapter.",
+        "Replaces a chapter's draft body (and optionally its title) on Albedo. Pass baseUpdatedAt (the updatedAt read_chapter returned) so a newer remote edit is reported as a conflict instead of being overwritten; without baseUpdatedAt the save overwrites whatever is on the server (last writer wins). Published readers see the change only after publish_chapter.",
       inputSchema: {
         novelId,
         chapterId,
         body: z.string().max(500_000).describe("The full plain-text chapter body."),
         title: title.optional().describe("New chapter title."),
-        baseUpdatedAt: z.string().optional().describe("updatedAt of the draft you edited, for conflict detection."),
+        baseUpdatedAt: z.string().optional().describe(
+          "updatedAt of the draft you edited, for conflict detection. Omit only to overwrite unconditionally (last writer wins).",
+        ),
       },
       annotations: OVERWRITE,
     },

@@ -10,6 +10,11 @@ async function readBody(file: string): Promise<string> {
   return normaliseText(await readFile(file, "utf8"));
 }
 
+/** Quotes a command-line argument for POSIX shells when needed. */
+function shellArg(value: string): string {
+  return /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
 function chapterState(chapter: Chapter): string {
   if (chapter.status === "published" && chapter.hasUnpublishedChanges) return "published*";
   return chapter.status;
@@ -48,8 +53,11 @@ export function registerChapters(program: Command, ctx: Context): void {
       const draft = await api.getDraft(novelId, chapterId);
       if (opts.out) {
         await writeFile(opts.out, draft.body, "utf8");
+        ctx.err(`Wrote "${draft.title}" to ${opts.out} (updatedAt ${draft.updatedAt}).`);
+        ctx.err(
+          `Save your edits with: albedo chapters save ${shellArg(novelId)} ${shellArg(chapterId)} --file ${shellArg(opts.out)} --base-updated-at ${draft.updatedAt}`,
+        );
         if (opts.json) return ctx.json({ ...draft, body: undefined, file: opts.out });
-        ctx.err(`Wrote "${draft.title}" to ${opts.out}`);
         return;
       }
       if (opts.json) return ctx.json(draft);
@@ -75,25 +83,40 @@ export function registerChapters(program: Command, ctx: Context): void {
 
   chapters
     .command("save")
-    .description("Replace a chapter's draft body with a text file")
+    .description(
+      "Replace a chapter's draft body with a text file (pass --base-updated-at from `chapters show`, or --force)",
+    )
     .argument("<novelId>", "novel id")
     .argument("<chapterId>", "chapter id")
     .requiredOption("--file <path>", "text file with the new body")
     .option("--title <title>", "also change the title")
-    .option("--force", "save without checking for a concurrent change")
+    .option(
+      "--base-updated-at <iso>",
+      "updatedAt of the draft you edited (printed by `chapters show --out`); a newer remote edit is a conflict (exit 4)",
+    )
+    .option("--force", "overwrite without checking for a concurrent change (last writer wins)")
     .option("--json", "print JSON")
     .action(
       async (
         novelId: string,
         chapterId: string,
-        opts: { file: string; title?: string; force?: boolean; json?: boolean },
+        opts: { file: string; title?: string; baseUpdatedAt?: string; force?: boolean; json?: boolean },
         cmd: Command,
       ) => {
+        if (opts.force && opts.baseUpdatedAt !== undefined) {
+          throw new UsageError("Pass either --base-updated-at or --force, not both.");
+        }
+        if (!opts.force && opts.baseUpdatedAt === undefined) {
+          throw new UsageError(
+            "Pass --base-updated-at <iso> with the updatedAt of the draft you edited (printed by `albedo chapters show --out <file>`) " +
+              "so a newer remote edit is reported as a conflict, or --force to overwrite it (last writer wins).",
+          );
+        }
         const body = await readBody(opts.file);
         const { api } = await ctx.api(cmd);
         const input: DraftSaveInput = { body };
         if (opts.title !== undefined) input.title = opts.title;
-        if (!opts.force) input.baseUpdatedAt = (await api.getDraft(novelId, chapterId)).updatedAt;
+        if (opts.baseUpdatedAt !== undefined) input.baseUpdatedAt = opts.baseUpdatedAt;
         const draft = await api.saveDraft(novelId, chapterId, input);
         if (opts.json) return ctx.json({ ...draft, body: undefined });
         ctx.out(`Saved chapter ${draft.chapterId}: ${draft.title} (${draft.wordCount} words, version ${draft.version})`);

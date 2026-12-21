@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { CliError } from "../util/errors.js";
 import { xdgStateHome } from "../util/paths.js";
@@ -91,4 +91,56 @@ export async function deleteCredentials(profile: string): Promise<boolean> {
   delete all[profile];
   await writeAll(all);
   return true;
+}
+
+/** A lock older than this is assumed to belong to a crashed process and is removed. */
+export const LOCK_STALE_MS = 30_000;
+/** Give up waiting for the lock after this long. */
+export const LOCK_TIMEOUT_MS = 10_000;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Runs `fn` while holding an exclusive cross-process lock on the credentials file
+ * (`credentials.json.lock`, created with O_EXCL). Used around token refresh so two processes never spend the same
+ * rotating refresh token.
+ */
+export async function withCredentialsLock<T>(fn: () => Promise<T>): Promise<T> {
+  const path = `${credentialsPath()}.lock`;
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  let delay = 10;
+  for (;;) {
+    try {
+      const handle = await open(path, "wx", 0o600);
+      try {
+        await handle.writeFile(`${process.pid} ${new Date().toISOString()}\n`);
+      } finally {
+        await handle.close();
+      }
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    try {
+      const info = await stat(path);
+      if (Date.now() - info.mtimeMs > LOCK_STALE_MS) {
+        await rm(path, { force: true });
+        continue;
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    if (Date.now() >= deadline) {
+      throw new CliError(`Timed out waiting for the credentials lock ${path}; delete it if no other albedo process is running.`);
+    }
+    await sleep(delay + Math.floor(Math.random() * delay));
+    delay = Math.min(delay * 2, 200);
+  }
+  try {
+    return await fn();
+  } finally {
+    await rm(path, { force: true });
+  }
 }

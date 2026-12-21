@@ -1,5 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { existsSync } from "node:fs";
+import { utimes, writeFile } from "node:fs/promises";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  credentialsPath,
   getAccessToken,
   loadCredentials,
   login,
@@ -80,19 +83,42 @@ describe("login", () => {
     expect(page).toContain("You can close this tab");
   });
 
-  it("rejects a callback with the wrong state", async () => {
+  it("answers 400 to callbacks with a missing or wrong state and keeps waiting for the matching one", async () => {
+    const statuses: number[] = [];
+    const result = await login(profile, {
+      openBrowser: async (url) => {
+        const redirect = new URL(new URL(url).searchParams.get("redirect_uri")!);
+        const forged = (params: Record<string, string>) => {
+          const u = new URL(redirect);
+          for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
+          return fetch(u).then((r) => statuses.push(r.status));
+        };
+        await forged({ code: "x", state: "forged" });
+        await forged({ code: "x" });
+        await forged({ error: "access_denied", state: "forged" });
+        await forged({ error: "access_denied" });
+        void fetch(url).catch(() => undefined);
+        return true;
+      },
+    });
+    expect(statuses).toEqual([400, 400, 400, 400]);
+    expect(result.claims).toMatchObject({ sub: "writer1" });
+    expect(await loadCredentials("local")).not.toBeNull();
+  });
+
+  it("times out when only callbacks with the wrong state arrive", async () => {
     await expect(
       login(profile, {
+        timeoutMs: 300,
         openBrowser: async (url) => {
-          const u = new URL(url);
-          const redirect = new URL(u.searchParams.get("redirect_uri")!);
+          const redirect = new URL(new URL(url).searchParams.get("redirect_uri")!);
           redirect.searchParams.set("code", "x");
           redirect.searchParams.set("state", "forged");
           void fetch(redirect).catch(() => undefined);
           return true;
         },
       }),
-    ).rejects.toThrow(/state mismatch/);
+    ).rejects.toThrow(/timed out/);
     expect(await loadCredentials("local")).toBeNull();
   });
 
@@ -159,6 +185,37 @@ describe("session", () => {
     const [a, b] = await Promise.all([getAccessToken(profile), getAccessToken(profile)]);
     expect(a).toBe(b);
     expect(auth.tokenCount).toBe(2);
+  });
+
+  it("refreshes once when two processes need a new token at the same time", async () => {
+    await login(profile, { openBrowser: browser });
+    const first = (await loadCredentials("local"))!;
+    await saveCredentials("local", { ...first, expiresAt: new Date(0).toISOString() });
+    // Two module instances do not share the in-process deduplication, like two separate processes.
+    vi.resetModules();
+    const a = (await import("../src/auth/session.js")) as typeof import("../src/auth/session.js");
+    vi.resetModules();
+    const b = (await import("../src/auth/session.js")) as typeof import("../src/auth/session.js");
+    expect(a.getAccessToken).not.toBe(b.getAccessToken);
+    const [tokenA, tokenB] = await Promise.all([a.getAccessToken(profile), b.getAccessToken(profile)]);
+    expect(tokenA).toBe(tokenB);
+    const refreshes = auth.requests.filter(
+      (r) => r.path === "/oauth2/token" && new URLSearchParams(r.body).get("grant_type") === "refresh_token",
+    );
+    expect(refreshes).toHaveLength(1);
+    expect((await loadCredentials("local"))!.accessToken).toBe(tokenA);
+    expect(existsSync(`${credentialsPath()}.lock`)).toBe(false);
+  });
+
+  it("takes over a stale credentials lock", async () => {
+    await login(profile, { openBrowser: browser });
+    const first = (await loadCredentials("local"))!;
+    await saveCredentials("local", { ...first, expiresAt: new Date(0).toISOString() });
+    const lock = `${credentialsPath()}.lock`;
+    await writeFile(lock, "12345\n");
+    const old = new Date(Date.now() - 60_000);
+    await utimes(lock, old, old);
+    expect(await getAccessToken(profile)).not.toBe(first.accessToken);
   });
 
   it("throws NotLoggedInError when the refresh token is rejected", async () => {

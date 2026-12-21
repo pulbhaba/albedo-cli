@@ -86,10 +86,13 @@ albedo logout             # revokes the session and deletes the stored credentia
 ```
 
 `login` listens on `http://127.0.0.1:<port>/callback` until the browser comes back (5 minutes at most), so the
-browser must run on the same machine. Two-step sign-in (MFA) works as on the website.
+browser must run on the same machine. Two-step sign-in (MFA) works as on the website. A callback that does not
+carry this sign-in's `state` (for example from an old tab) is refused and ignored; `login` keeps waiting.
 
 Credentials are stored per profile in `$XDG_STATE_HOME/albedo/credentials.json` (default
-`~/.local/state/albedo/credentials.json`, mode 0600). The access token is refreshed automatically.
+`~/.local/state/albedo/credentials.json`, mode 0600). The access token is refreshed automatically; concurrent
+`albedo` processes (for example the MCP server and a terminal command) take turns through
+`credentials.json.lock`, so the rotating refresh token is used only once.
 
 ## The local book directory
 
@@ -161,14 +164,19 @@ albedo book clone <novelId> my-novel
   `albedo book push my-novel --publish` publishes every chapter with text, and
   `albedo book push my-novel --publish chapters/002-the-road.txt` only the listed chapters (ids or files).
   Chapters stay private drafts until published; later edits stay unpublished until you publish again.
+  A chapter is published only when its remote draft matches the local file after the push; chapters that changed
+  remotely or have a conflict are reported as skipped instead.
 - `albedo book pull [dir]` brings remote changes (for example from the web editor) into the local files, titles,
   order and settings.
 - Conflicts: when the same chapter or the settings changed on both sides since the last sync, `push` and `pull`
   stop for that item and exit with code 4. Either `pull` to take the remote version or `push --force` to
-  overwrite it; `pull --force` overwrites your local changes instead.
+  overwrite it; `pull --force` overwrites your local changes instead. Settings that differ when there is no
+  last sync to compare with (for example after `.albedo/state.json` was deleted) are also a conflict.
 - Removing a chapter from `book.toml` does not delete it remotely. `push --prune` **permanently deletes** remote
   chapters that are not listed in `book.toml`; run it with `--dry-run` first.
-- Reorder chapters by reordering the `[[chapters]]` entries and pushing.
+- Reorder chapters by reordering the `[[chapters]]` entries and pushing. A reorder made remotely (for example in
+  the web editor) is not undone by `push`: it is skipped until you `pull`, and a different reorder on both
+  sides is an order conflict. New chapters appended at the end of `book.toml` do not count as a local reorder.
 
 ## Command reference
 
@@ -190,7 +198,7 @@ Global options: `--config <file>`, `--profile <name>`, `-v, --version`, `-h, --h
 | `albedo chapters list <novelId>` | Chapters in reading order |
 | `albedo chapters show <novelId> <chapterId> [--out <file>]` | Print or save a chapter draft |
 | `albedo chapters create <novelId> --title <t> [--file <f>]` | Add a chapter at the end |
-| `albedo chapters save <novelId> <chapterId> --file <f> [--title <t>] [--force]` | Replace a chapter draft |
+| `albedo chapters save <novelId> <chapterId> --file <f> [--title <t>] (--base-updated-at <iso>\|--force)` | Replace a chapter draft |
 | `albedo chapters rename <novelId> <chapterId> <title>` | Change a chapter title |
 | `albedo chapters delete <novelId> <chapterId> --yes` | Delete a chapter |
 | `albedo chapters publish\|unpublish <novelId> <chapterId>` | Publish or withdraw a chapter |
@@ -205,6 +213,12 @@ Global options: `--config <file>`, `--profile <name>`, `-v, --version`, `-h, --h
 | `albedo book push [dir] [--publish [chapters...]] [--dry-run] [--force] [--prune]` | Upload local changes |
 | `albedo book pull [dir] [--force]` | Update the local book from the remote |
 | `albedo mcp [--book <dir>]` | Run the MCP server on stdio |
+
+Editing one chapter without a book directory: `albedo chapters show <novelId> <chapterId> --out one.txt` writes
+the draft and prints its `updatedAt` with the matching `albedo chapters save ... --base-updated-at <iso>` command.
+Saving with that base reports a newer remote edit as a conflict (exit code 4); `--force` overwrites instead (last
+writer wins). `chapters save` refuses to run without one of the two. The MCP `save_chapter` tool likewise takes
+an optional `baseUpdatedAt` from `read_chapter`; without it the save overwrites.
 
 `--genre` and `--tag` take several values (`--genre fantasy romance`); put positional arguments before them.
 
