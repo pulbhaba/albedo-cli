@@ -82,7 +82,7 @@ export interface StatusReport {
   /** Null when the remote was not checked. */
   novelExists: boolean | null;
   remoteChecked: boolean;
-  /** Local metadata differs from the last synced (or, with remote, from the remote). */
+  /** Local metadata was edited since the last sync (and, with remote, differs from the remote). */
   metadataChanged: boolean;
   /** Remote metadata changed since the last sync; null without remote. */
   remoteMetadataChanged: boolean | null;

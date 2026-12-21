@@ -218,6 +218,17 @@ describe("push", () => {
   });
 });
 
+describe("status", () => {
+  it("reports a remote-only settings change as remote, not local", async () => {
+    const { novelId } = await pushedBook();
+    await api.updateManuscript(novelId, { synopsis: "From the web" });
+    expect(await status(api, dir)).toMatchObject({ metadataChanged: false, remoteMetadataChanged: true });
+
+    await updateBookSettings(dir, { synopsis: "Local edit" });
+    expect(await status(api, dir)).toMatchObject({ metadataChanged: true, remoteMetadataChanged: true });
+  });
+});
+
 describe("pull", () => {
   it("adds new remote chapters and applies remote edits, titles and metadata", async () => {
     const { novelId, ids } = await pushedBook();

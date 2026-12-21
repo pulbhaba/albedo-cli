@@ -161,7 +161,11 @@ export async function status(api: WorkspaceApi | null, dir: string): Promise<Sta
   }
 
   const remoteMeta = remoteMetadata(manuscript);
-  report.metadataChanged = metadataDiff(localMeta, remoteMeta).length > 0;
+  // Changed locally: edited since the last sync (or never synced) and different from the remote. A remote-only
+  // change is reported by remoteMetadataChanged alone.
+  report.metadataChanged =
+    metadataDiff(localMeta, remoteMeta).length > 0 &&
+    (state.metadataHash === null || metadataHash(localMeta) !== state.metadataHash);
   report.remoteMetadataChanged = metadataHash(remoteMeta) !== state.metadataHash;
 
   const remote = byDisplayOrder(await api.listChapters(manuscript.id));
