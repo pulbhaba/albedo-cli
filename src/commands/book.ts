@@ -24,9 +24,9 @@ function describe(item: { title?: string; file?: string; chapterId?: string }): 
   return parts.filter(Boolean).join(" ");
 }
 
-function printActions(ctx: Context, actions: SyncAction[], dryRun = false): void {
+function printActions(ctx: Context, actions: SyncAction[], dryRun = false, conflicts = 0): void {
   if (actions.length === 0) {
-    ctx.out("Nothing to do.");
+    if (conflicts === 0) ctx.out("Nothing to do.");
     return;
   }
   for (const action of actions) {
@@ -38,19 +38,19 @@ function printActions(ctx: Context, actions: SyncAction[], dryRun = false): void
 }
 
 function printSkipped(ctx: Context, skipped: SkippedItem[]): void {
-  for (const item of skipped) ctx.err(`skipped ${item.kind}  ${describe(item)}: ${item.reason}`);
+  for (const item of skipped) ctx.err(`skipped ${[item.kind, describe(item)].filter(Boolean).join("  ")}: ${item.reason}`);
 }
 
 function failOnConflicts(ctx: Context, conflicts: ConflictItem[], hint: string): void {
   if (conflicts.length === 0) return;
-  for (const item of conflicts) ctx.err(`conflict ${item.kind}  ${describe(item)}: ${item.reason}`);
+  for (const item of conflicts) ctx.err(`conflict ${[item.kind, describe(item)].filter(Boolean).join("  ")}: ${item.reason}`);
   throw new ConflictError(`${conflicts.length} conflict(s). ${hint}`);
 }
 
 function printStatus(ctx: Context, report: StatusReport): void {
   ctx.out(`book     ${report.dir}`);
   ctx.out(
-    `novel    ${report.novelId ?? "(not created yet; push creates it)"}${report.novelExists === false ? " (not found remotely)" : ""}`,
+    `novel    ${report.novelId ?? "(not created yet; push creates it)"}${report.novelId && report.novelExists === false ? " (not found remotely)" : ""}`,
   );
   if (!report.remoteChecked) ctx.out("remote   not checked");
   const changes: string[] = [];
@@ -138,7 +138,7 @@ export function registerBook(program: Command, ctx: Context): void {
       const result = await pull(api, dir, { force: Boolean(opts.force) });
       if (opts.json) ctx.json(result);
       else {
-        printActions(ctx, result.actions);
+        printActions(ctx, result.actions, false, result.conflicts.length);
         printSkipped(ctx, result.skipped);
       }
       failOnConflicts(ctx, result.conflicts, "Resolve them locally, or pass --force to take the remote version.");
@@ -173,7 +173,7 @@ export function registerBook(program: Command, ctx: Context): void {
         });
         if (opts.json) ctx.json(result);
         else {
-          printActions(ctx, result.actions, result.dryRun);
+          printActions(ctx, result.actions, result.dryRun, result.conflicts.length);
           printSkipped(ctx, result.skipped);
           if (result.novelId && !result.dryRun) ctx.err(`novel ${result.novelId}`);
         }
